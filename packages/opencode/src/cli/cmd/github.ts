@@ -145,6 +145,40 @@ const WORKFLOW_FILE = ".github/workflows/opencode.yml"
 const USER_EVENTS = ["issue_comment", "pull_request_review_comment", "issues", "pull_request"] as const
 const REPO_EVENTS = ["schedule", "workflow_dispatch"] as const
 const SUPPORTED_EVENTS = [...USER_EVENTS, ...REPO_EVENTS] as const
+const PR_RESPONSE_SCHEMA = {
+  $schema: "http://json-schema.org/draft-07/schema#",
+  title: "GitHubPullRequestResponse",
+  type: "object",
+  properties: {
+    comments: {
+      type: "array",
+      items: {
+        type: "string",
+      },
+    },
+    review: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+          },
+          position: {
+            type: "number",
+          },
+          body: {
+            type: "string",
+          },
+        },
+        required: ["path", "position", "body"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["comments", "review"],
+  additionalProperties: false,
+} as const
 
 type UserEvent = (typeof USER_EVENTS)[number]
 type RepoEvent = (typeof REPO_EVENTS)[number]
@@ -611,17 +645,19 @@ export const GithubRunCommand = cmd({
             await checkoutLocalBranch(prData)
             const head = await gitText(["rev-parse", "HEAD"])
             const dataPrompt = buildPromptDataForPR(prData)
-            const response = await chat(`${userPrompt}\n\n${dataPrompt}`, promptFiles)
+            const response = await chatStructured(`${userPrompt}\n\n${dataPrompt}`, PR_RESPONSE_SCHEMA, promptFiles)
+            const pretty = JSON.stringify(response, null, 2)
             const { dirty, uncommittedChanges, switched } = await branchIsDirty(head, prData.headRefName)
             if (switched) {
               console.log("Agent managed its own branch, skipping infrastructure push")
             }
             if (dirty && !switched) {
-              const summary = await summarize(response)
+              const summary = await summarize(pretty)
               await pushToLocalBranch(summary, uncommittedChanges)
             }
-            const hasShared = prData.comments.nodes.some((c) => c.body.includes(`${shareBaseUrl}/s/${shareId}`))
-            await createComment(`${response}${footer({ image: !hasShared })}`)
+            // const hasShared = prData.comments.nodes.some((c) => c.body.includes(`${shareBaseUrl}/s/${shareId}`))
+            // await createComment(`${response}${footer({ image: !hasShared })}`)
+            console.log(pretty)
             await removeReaction(commentType)
           }
           // Fork PR
@@ -629,17 +665,19 @@ export const GithubRunCommand = cmd({
             const forkBranch = await checkoutForkBranch(prData)
             const head = await gitText(["rev-parse", "HEAD"])
             const dataPrompt = buildPromptDataForPR(prData)
-            const response = await chat(`${userPrompt}\n\n${dataPrompt}`, promptFiles)
+            const response = await chatStructured(`${userPrompt}\n\n${dataPrompt}`, PR_RESPONSE_SCHEMA, promptFiles)
+            const pretty = JSON.stringify(response, null, 2)
             const { dirty, uncommittedChanges, switched } = await branchIsDirty(head, forkBranch)
             if (switched) {
               console.log("Agent managed its own branch, skipping infrastructure push")
             }
             if (dirty && !switched) {
-              const summary = await summarize(response)
+              const summary = await summarize(pretty)
               await pushToForkBranch(summary, prData, uncommittedChanges)
             }
-            const hasShared = prData.comments.nodes.some((c) => c.body.includes(`${shareBaseUrl}/s/${shareId}`))
-            await createComment(`${response}${footer({ image: !hasShared })}`)
+            // const hasShared = prData.comments.nodes.some((c) => c.body.includes(`${shareBaseUrl}/s/${shareId}`))
+            // await createComment(`${response}${footer({ image: !hasShared })}`)
+            console.log(pretty)
             await removeReaction(commentType)
           }
         }
@@ -1022,6 +1060,72 @@ export const GithubRunCommand = cmd({
         }
 
         return summaryText
+      }
+
+      async function chatStructured(message: string, schema: Record<string, unknown>, files: PromptFiles = []) {
+        console.log("Sending structured message to opencode...")
+
+        const result = await SessionPrompt.prompt({
+          sessionID: session.id,
+          messageID: MessageID.ascending(),
+          variant,
+          model: {
+            providerID,
+            modelID,
+          },
+          format: {
+            type: "json_schema",
+            schema,
+            retryCount: 1,
+          },
+          parts: [
+            {
+              id: PartID.ascending(),
+              type: "text",
+              text: message,
+            },
+            ...files.flatMap((f) => [
+              {
+                id: PartID.ascending(),
+                type: "file" as const,
+                mime: f.mime,
+                url: `data:${f.mime};base64,${f.content}`,
+                filename: f.filename,
+                source: {
+                  type: "file" as const,
+                  text: {
+                    value: f.replacement,
+                    start: f.start,
+                    end: f.end,
+                  },
+                  path: f.filename,
+                },
+              },
+            ]),
+          ],
+        })
+
+        if (result.info.role === "assistant" && result.info.error) {
+          const err = result.info.error
+          console.error("Agent error:", err)
+
+          if (err.name === "ContextOverflowError") {
+            throw new Error(formatPromptTooLargeError(files))
+          }
+
+          const msg = err.data?.message || ""
+          throw new Error(`${err.name}: ${msg}`)
+        }
+
+        if (result.info.role !== "assistant") {
+          throw new Error("Failed to parse response: assistant message missing")
+        }
+
+        if (result.info.structured === undefined) {
+          throw new Error("Model did not produce structured output")
+        }
+
+        return result.info.structured
       }
 
       async function getOidcToken() {
@@ -1626,6 +1730,12 @@ query($owner: String!, $repo: String!, $number: Int!) {
           ...(files.length > 0 ? ["<pull_request_changed_files>", ...files, "</pull_request_changed_files>"] : []),
           ...(reviewData.length > 0 ? ["<pull_request_reviews>", ...reviewData, "</pull_request_reviews>"] : []),
           "</pull_request>",
+          "<output>",
+          `Return your final answer using the structured output schema ${JSON.stringify(PR_RESPONSE_SCHEMA)}.`,
+          "Each element of comments array will be treated as body parameter for such call octokit.issues.createComment({owner, repo, issue_number, body}) call.",
+          "Elements of the review objects will be used to create new review entry via octokit.pulls.createReview({owner, repo, pull_number, comments[].path, comments[].body}) call.",
+          "Return empty arrays for comments and review when there is nothing new to post.",
+          "</output>",
         ].join("\n")
       }
 
